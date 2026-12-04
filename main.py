@@ -1,14 +1,157 @@
+import asyncio
 import os
 import random
 import sqlite3
+import time
 from pathlib import Path
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 app = FastAPI(title="หมากรุก")
 game_rooms: dict[str, dict] = {}
 werewolf_rooms: dict[str, dict] = {}
+WEREWOLF_PHASE_SECONDS = {"night": 30, "day": 30}
+
+
+@app.get("/game-controls.js")
+async def game_controls_script() -> Response:
+    return Response(
+        content="""
+(() => {
+  const style = document.createElement("style");
+  style.textContent = `
+    #game-controls { position:fixed; z-index:20; top:12px; right:12px; display:flex; align-items:center; gap:9px; padding:7px 9px; border:1px solid #ffffff30; border-radius:12px; color:#fff; background:#26352eeF; box-shadow:0 4px 16px #0002; font:500 12px system-ui,sans-serif; }
+    #game-countdown { min-width:118px; text-align:center; }
+    #game-sound-toggle { min-height:30px; padding:3px 8px; border:1px solid #ffffff40; border-radius:8px; color:inherit; background:#ffffff12; font:inherit; cursor:pointer; }
+    #game-countdown[data-urgent="true"] { color:#ffd27a; }
+    @media(max-width:520px) { #game-controls { top:8px; right:8px; gap:5px; padding:5px 6px; font-size:11px; } #game-countdown { min-width:92px; } }
+  `;
+  document.head.append(style);
+
+  const panel = document.createElement("div");
+  panel.id = "game-controls";
+  panel.setAttribute("role", "group");
+  panel.setAttribute("aria-label", "ตัวจับเวลาและเสียงเกม");
+  const countdown = document.createElement("span");
+  countdown.id = "game-countdown";
+  countdown.textContent = "⏱ รอเริ่มเกม";
+  countdown.setAttribute("aria-live", "polite");
+  const soundButton = document.createElement("button");
+  soundButton.id = "game-sound-toggle";
+  soundButton.type = "button";
+  panel.append(countdown, soundButton);
+  document.body.append(panel);
+
+  let audio = null;
+  let enabled = localStorage.getItem("gameSoundEnabled") === "true";
+  let current = null;
+  let lastBeepAt = null;
+  let expired = false;
+
+  function updateSoundButton() {
+    soundButton.textContent = enabled ? "🔊 เสียงเปิด" : "🔇 เสียงปิด";
+    soundButton.setAttribute("aria-pressed", String(enabled));
+  }
+
+  function playSound(kind) {
+    if (!enabled) return;
+    try {
+      audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+      if (audio.state === "suspended") audio.resume();
+      const notes = kind === "phase" ? [523, 659] : kind === "timeout" ? [220, 165] : kind === "tick" ? [880] : [660];
+      notes.forEach((frequency, index) => {
+        const oscillator = audio.createOscillator();
+        const gain = audio.createGain();
+        const start = audio.currentTime + index * 0.11;
+        oscillator.type = "sine";
+        oscillator.frequency.value = frequency;
+        gain.gain.setValueAtTime(0.0001, start);
+        gain.gain.exponentialRampToValueAtTime(0.12, start + 0.015);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.16);
+        oscillator.connect(gain);
+        gain.connect(audio.destination);
+        oscillator.start(start);
+        oscillator.stop(start + 0.17);
+      });
+    } catch (error) {
+      console.warn("เล่นเสียงเกมไม่ได้", error);
+    }
+  }
+
+  soundButton.addEventListener("click", () => {
+    enabled = !enabled;
+    localStorage.setItem("gameSoundEnabled", String(enabled));
+    updateSoundButton();
+    if (enabled) playSound("tick");
+  });
+  updateSoundButton();
+
+  function setTimer(key, label, deadline) {
+    if (!key || !deadline) {
+      current = null;
+      countdown.textContent = "⏱ รอเริ่มเกม";
+      countdown.removeAttribute("data-urgent");
+      lastBeepAt = null;
+      expired = false;
+      return;
+    }
+    if (!current || current.key !== key) {
+      if (current) playSound("phase");
+      current = { key, label, deadline };
+      lastBeepAt = null;
+      expired = false;
+    } else {
+      current.label = label;
+      current.deadline = deadline;
+    }
+    updateTimer();
+  }
+
+  function setTurn(key, label, active = true) {
+    if (!active) {
+      setTimer(null, "", null);
+      return;
+    }
+    if (!current || current.key !== key) {
+      setTimer(key, label, Date.now() + 30000);
+    } else {
+      current.label = label;
+      updateTimer();
+    }
+  }
+
+  function setDeadline(deadline, key, label) {
+    if (!deadline || !key) {
+      setTimer(null, "", null);
+      return;
+    }
+    setTimer(key, label, deadline * 1000);
+  }
+
+  function updateTimer() {
+    if (!current) return;
+    const remaining = Math.max(0, Math.ceil((current.deadline - Date.now()) / 1000));
+    const minutes = String(Math.floor(remaining / 60)).padStart(2, "0");
+    const seconds = String(remaining % 60).padStart(2, "0");
+    countdown.textContent = remaining ? `⏱ ${minutes}:${seconds} · ${current.label}` : `⏱ หมดเวลา · ${current.label}`;
+    countdown.dataset.urgent = String(remaining > 0 && remaining <= 10);
+    if (remaining > 0 && remaining <= 10 && remaining !== lastBeepAt) {
+      lastBeepAt = remaining;
+      playSound("tick");
+    }
+    if (!remaining && !expired) {
+      expired = true;
+      playSound("timeout");
+    }
+  }
+
+  window.gameControls = { setTurn, setDeadline, playSound };
+  window.setInterval(updateTimer, 250);
+})();
+""",
+        media_type="application/javascript",
+    )
 
 
 def werewolf_snapshot(room: dict, seat: int) -> dict:
@@ -18,6 +161,7 @@ def werewolf_snapshot(room: dict, seat: int) -> dict:
         "seat": seat,
         "room": room["code"],
         "phase": room["phase"],
+        "deadline": room.get("deadline"),
         "day": room["day"],
         "host": room["host"],
         "players": [
@@ -47,6 +191,56 @@ async def send_werewolf_state(room: dict) -> None:
         socket = player["socket"]
         if socket is not None:
             await socket.send_json(werewolf_snapshot(room, seat))
+
+
+async def start_werewolf_timer(room: dict) -> None:
+    previous = room.get("timer_task")
+    if previous and previous is not asyncio.current_task() and not previous.done():
+        previous.cancel()
+    seconds = WEREWOLF_PHASE_SECONDS.get(room["phase"])
+    if seconds is None:
+        room["deadline"] = None
+        room["timer_task"] = None
+        return
+    deadline = time.time() + seconds
+    room["deadline"] = deadline
+    room["timer_task"] = asyncio.create_task(werewolf_phase_timeout(room, room["phase"], deadline))
+
+
+async def werewolf_phase_timeout(room: dict, phase: str, deadline: float) -> None:
+    try:
+        await asyncio.sleep(max(0, deadline - time.time()))
+        if room["phase"] != phase or room.get("deadline") != deadline:
+            return
+        room["timer_task"] = None
+        if phase == "night":
+            living = [index for index, player in enumerate(room["players"]) if player["alive"]]
+            for seat, player in enumerate(room["players"]):
+                if (
+                    player["alive"] and player["socket"] is not None
+                    and player["role"] in {"wolf", "seer", "doctor"}
+                    and seat not in room["actions"]
+                ):
+                    targets = [
+                        target for target in living
+                        if target != seat and not (
+                            player["role"] == "wolf"
+                            and room["players"][target]["role"] == "wolf"
+                        )
+                    ]
+                    if targets:
+                        room["actions"][seat] = random.choice(targets)
+            await resolve_werewolf_night(room)
+        elif phase == "day":
+            living = [index for index, player in enumerate(room["players"]) if player["alive"]]
+            for seat, player in enumerate(room["players"]):
+                if player["alive"] and player["socket"] is not None and seat not in room["votes"]:
+                    targets = [target for target in living if target != seat]
+                    if targets:
+                        room["votes"][seat] = random.choice(targets)
+            await resolve_werewolf_vote(room)
+    except asyncio.CancelledError:
+        pass
 
 
 def werewolf_winner(room: dict) -> str | None:
@@ -112,6 +306,7 @@ async def resolve_werewolf_night(room: dict) -> None:
         room["votes"] = {}
         room["day"] += 1
         fill_werewolf_ai_votes(room)
+    await start_werewolf_timer(room)
     await send_werewolf_state(room)
 
 
@@ -156,6 +351,7 @@ async def resolve_werewolf_vote(room: dict) -> None:
         if all(seat in room["actions"] for seat in actors):
             await resolve_werewolf_night(room)
             return
+    await start_werewolf_timer(room)
     await send_werewolf_state(room)
 
 
@@ -291,6 +487,7 @@ async def werewolf_socket(websocket: WebSocket, room_code: str) -> None:
                 room["message"] = "คืนที่ 1: บทบาทพิเศษเลือกเป้าหมาย"
                 if message.get("type") == "start_ai":
                     fill_werewolf_ai_actions(room)
+                await start_werewolf_timer(room)
                 await send_werewolf_state(room)
                 if message.get("type") == "start_ai":
                     await resolve_werewolf_night(room)
@@ -963,6 +1160,7 @@ async def home() -> str:
           </div>
         </div>
 
+        <script src="/game-controls.js"></script>
         <script type="module">
           import { Chess } from "https://cdn.jsdelivr.net/npm/chess.js@1.4.0/+esm";
 
@@ -1281,6 +1479,11 @@ async def home() -> str:
             renderStatus();
             renderMoves();
             renderPlayers();
+            window.gameControls.setTurn(
+              "chess:" + matchId + ":" + mode + ":" + game.turn(),
+              game.turn() === "w" ? "ฝ่ายขาว" : "ฝ่ายดำ",
+              !game.isGameOver() && (mode !== "online" || roomReady),
+            );
           }
 
           function showPromotion(from, to) {
@@ -1394,6 +1597,7 @@ async def home() -> str:
           }
 
           function afterMove() {
+            window.gameControls.playSound("move");
             render();
             publishRoomState();
             reportWinner();
@@ -1564,6 +1768,7 @@ async def werewolf() -> str:
             <p class="help">กลางคืน: หมาป่าเลือกเหยื่อ, หมอเลือกช่วยชีวิต, ผู้หยั่งรู้ตรวจสอบบทบาท · กลางวัน: ผู้เล่นที่ยังอยู่โหวตขับไล่ผู้ต้องสงสัย · ชาวบ้านชนะเมื่อกำจัดหมาป่าหมด ส่วนหมาป่าชนะเมื่อมีจำนวนเท่าหรือมากกว่าฝ่ายชาวบ้าน</p>
           </section>
         </main>
+        <script src="/game-controls.js"></script>
         <script>
           const roleLabels = { wolf:"หมาป่า", seer:"ผู้หยั่งรู้", doctor:"หมอ", villager:"ชาวบ้าน" };
           const roleDescriptions = {
@@ -1617,6 +1822,13 @@ async def werewolf() -> str:
 
           function render() {
             if (!state) return;
+            window.gameControls.setDeadline(
+              state.deadline,
+              state.phase === "night" || state.phase === "day"
+                ? state.room + ":" + state.phase + ":" + state.day
+                : null,
+              state.phase === "night" ? "กลางคืน" : "กลางวัน",
+            );
             const phaseTitle = document.getElementById("phase-title");
             const phaseMessage = document.getElementById("phase-message");
             const roleCard = document.getElementById("role-card");
@@ -1888,6 +2100,7 @@ async def uno() -> str:
             </div>
           </div>
         </div>
+        <script src="/game-controls.js"></script>
         <script>
           const colors = ["red", "blue", "green", "yellow"];
           const colorThai = { red: "แดง", blue: "น้ำเงิน", green: "เขียว", yellow: "เหลือง" };
@@ -2154,6 +2367,7 @@ async def uno() -> str:
           function playCard(player, index, chosenColor = null) {
             const card = hands[player][index];
             if (!card || gameOver) return;
+            window.gameControls.playSound("move");
             hands[player].splice(index, 1);
             discardPile.push(card);
             currentColor = chosenColor || card.color;
@@ -2233,6 +2447,11 @@ async def uno() -> str:
             document.getElementById("draw-button").disabled = currentPlayer !== 0 || busy || gameOver || hasDrawn || (mode === "online" && !roomReady);
             document.getElementById("pass-button").disabled = currentPlayer !== 0 || busy || gameOver || !hasDrawn || (mode === "online" && !roomReady);
             document.getElementById("new-game").disabled = mode === "online" && roomSeat !== 0;
+            window.gameControls.setTurn(
+              "uno:" + matchId + ":" + mode + ":" + currentPlayer,
+              currentPlayer === 0 ? (mode === "online" ? "คุณ" : "ผู้เล่น") : (mode === "online" ? "คู่แข่ง" : "AI"),
+              !gameOver && (mode !== "online" || roomReady),
+            );
           }
 
           function scheduleAi() {
@@ -2306,6 +2525,7 @@ async def uno() -> str:
 
           document.getElementById("draw-button").addEventListener("click", () => {
             if (currentPlayer !== 0 || busy || gameOver || hasDrawn || (mode === "online" && !roomReady)) return;
+            window.gameControls.playSound("move");
             drawCards(0, 1);
             hasDrawn = true;
             const drawn = hands[0][hands[0].length - 1];
@@ -2516,6 +2736,7 @@ async def makhos() -> str:
             </aside>
           </div>
         </main>
+        <script src="/game-controls.js"></script>
         <script>
           const boardElement = document.getElementById("board");
           const movesElement = document.getElementById("moves");
@@ -2924,6 +3145,11 @@ async def makhos() -> str:
             renderStatus();
             renderMoves();
             renderPlayers();
+            window.gameControls.setTurn(
+              "makhos:" + matchId + ":" + mode + ":" + turn,
+              turn === "w" ? "ฝ่ายขาว" : "ฝ่ายดำ",
+              !isFinished() && (mode !== "online" || roomReady),
+            );
           }
 
           function applyStep(from, step) {
@@ -2948,6 +3174,7 @@ async def makhos() -> str:
           }
 
           function finishTurn(from, steps, previousBoard, previousLastMove) {
+            window.gameControls.playSound("move");
             const notation = steps.map((step) => squareName(step.to))
               .join(steps.some((step) => step.capture) ? " × " : " – ");
             history.push({
