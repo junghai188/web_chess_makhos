@@ -1,4 +1,5 @@
 import os
+import random
 import sqlite3
 from pathlib import Path
 
@@ -7,6 +8,331 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 app = FastAPI(title="หมากรุก")
 game_rooms: dict[str, dict] = {}
+werewolf_rooms: dict[str, dict] = {}
+
+
+def werewolf_snapshot(room: dict, seat: int) -> dict:
+    player = room["players"][seat]
+    return {
+        "type": "state",
+        "seat": seat,
+        "room": room["code"],
+        "phase": room["phase"],
+        "day": room["day"],
+        "host": room["host"],
+        "players": [
+            {
+                "seat": index,
+                "name": item["name"],
+                "alive": item["alive"],
+                "connected": item["socket"] is not None or item.get("is_ai", False),
+                "is_ai": item.get("is_ai", False),
+            }
+            for index, item in enumerate(room["players"])
+        ],
+        "role": player["role"],
+        "private_note": player["private_note"],
+        "wolf_teammates": [
+            index for index, item in enumerate(room["players"])
+            if player["role"] == "wolf" and item["role"] == "wolf" and index != seat
+        ],
+        "message": room["message"],
+        "winner": room["winner"],
+        "submitted": seat in room["actions"] if room["phase"] == "night" else seat in room["votes"],
+    }
+
+
+async def send_werewolf_state(room: dict) -> None:
+    for seat, player in enumerate(room["players"]):
+        socket = player["socket"]
+        if socket is not None:
+            await socket.send_json(werewolf_snapshot(room, seat))
+
+
+def werewolf_winner(room: dict) -> str | None:
+    living = [player for player in room["players"] if player["alive"]]
+    wolves = sum(player["role"] == "wolf" for player in living)
+    if wolves == 0:
+        return "villagers"
+    if wolves >= len(living) - wolves:
+        return "werewolves"
+    return None
+
+
+async def resolve_werewolf_night(room: dict) -> None:
+    actors = [
+        seat for seat, player in enumerate(room["players"])
+        if player["alive"] and (player["socket"] is not None or player.get("is_ai", False))
+        and player["role"] in {"wolf", "seer", "doctor"}
+    ]
+    if any(seat not in room["actions"] for seat in actors):
+        return
+
+    wolf_votes = [
+        room["actions"][seat] for seat, player in enumerate(room["players"])
+        if player["alive"] and (player["socket"] is not None or player.get("is_ai", False))
+        and player["role"] == "wolf" and seat in room["actions"]
+    ]
+    victim = None
+    if wolf_votes:
+        counts = {target: wolf_votes.count(target) for target in set(wolf_votes)}
+        highest = max(counts.values())
+        victim = random.choice([target for target, count in counts.items() if count == highest])
+    saved = any(
+        room["actions"].get(seat) == victim
+        for seat, player in enumerate(room["players"])
+        if player["alive"] and player["role"] == "doctor"
+    )
+    for seat, player in enumerate(room["players"]):
+        if player["alive"] and player["role"] == "seer" and seat in room["actions"]:
+            target = room["actions"][seat]
+            role_name = "หมาป่า" if room["players"][target]["role"] == "wolf" else "ชาวบ้าน"
+            player["private_note"] = f"ผลตรวจ: {room['players'][target]['name']} เป็น{role_name}"
+
+    if victim is not None and not saved:
+        room["players"][victim]["alive"] = False
+        room["message"] = f"เช้าวันใหม่พบว่า {room['players'][victim]['name']} ถูกหมาป่ากิน"
+    elif victim is not None:
+        room["message"] = "หมาป่าพยายามล่า แต่หมอช่วยชีวิตไว้ได้"
+    else:
+        room["message"] = "คืนนี้ไม่มีผู้เล่นถูกกำจัด"
+
+    room["actions"] = {}
+    winner = werewolf_winner(room)
+    if not winner and not any(
+        player["alive"] and player["socket"] is not None and not player.get("is_ai", False)
+        for player in room["players"]
+    ):
+        winner = "werewolves" if any(player["alive"] and player["role"] == "wolf" for player in room["players"]) else "villagers"
+    if winner:
+        room["phase"] = "ended"
+        room["winner"] = winner
+    else:
+        room["phase"] = "day"
+        room["votes"] = {}
+        room["day"] += 1
+        fill_werewolf_ai_votes(room)
+    await send_werewolf_state(room)
+
+
+async def resolve_werewolf_vote(room: dict) -> None:
+    voters = [
+        seat for seat, player in enumerate(room["players"])
+        if player["alive"] and (player["socket"] is not None or player.get("is_ai", False))
+    ]
+    if any(seat not in room["votes"] for seat in voters):
+        return
+    counts = {target: list(room["votes"].values()).count(target) for target in set(room["votes"].values())}
+    highest = max(counts.values(), default=0)
+    top = [target for target, count in counts.items() if count == highest]
+    eliminated = random.choice(top) if len(top) == 1 else None
+    if eliminated is None:
+        room["message"] = "โหวตเสมอ ไม่มีใครถูกกำจัด"
+    else:
+        room["players"][eliminated]["alive"] = False
+        room["message"] = f"เสียงส่วนใหญ่โหวตให้ {room['players'][eliminated]['name']} ออกจากเกม"
+    room["votes"] = {}
+    winner = werewolf_winner(room)
+    if not winner and not any(
+        player["alive"] and player["socket"] is not None and not player.get("is_ai", False)
+        for player in room["players"]
+    ):
+        winner = "werewolves" if any(player["alive"] and player["role"] == "wolf" for player in room["players"]) else "villagers"
+    if winner:
+        room["phase"] = "ended"
+        room["winner"] = winner
+    else:
+        room["phase"] = "night"
+        room["actions"] = {}
+        room["day"] += 1
+        for player in room["players"]:
+            player["private_note"] = ""
+        fill_werewolf_ai_actions(room)
+        actors = [
+            seat for seat, player in enumerate(room["players"])
+            if player["alive"] and (player["socket"] is not None or player.get("is_ai", False))
+            and player["role"] in {"wolf", "seer", "doctor"}
+        ]
+        if all(seat in room["actions"] for seat in actors):
+            await resolve_werewolf_night(room)
+            return
+    await send_werewolf_state(room)
+
+
+def fill_werewolf_ai_actions(room: dict) -> None:
+    alive = [index for index, player in enumerate(room["players"]) if player["alive"]]
+    for seat, player in enumerate(room["players"]):
+        if not player.get("is_ai") or not player["alive"] or player["role"] not in {"wolf", "seer", "doctor"} or seat in room["actions"]:
+            continue
+        if player["role"] == "wolf":
+            targets = [index for index in alive if room["players"][index]["role"] != "wolf"]
+        elif player["role"] == "seer":
+            known_wolves = {
+                index for index, candidate in enumerate(room["players"])
+                if f"ผลตรวจ: {candidate['name']} เป็นหมาป่า" in player["private_note"]
+            }
+            targets = [index for index in alive if index != seat and index not in known_wolves]
+        else:
+            targets = alive
+        if targets:
+            room["actions"][seat] = random.choice(targets)
+
+
+def fill_werewolf_ai_votes(room: dict) -> None:
+    alive = [index for index, player in enumerate(room["players"]) if player["alive"]]
+    for seat, player in enumerate(room["players"]):
+        if not player.get("is_ai") or not player["alive"] or seat in room["votes"]:
+            continue
+        targets = [index for index in alive if index != seat]
+        if player["role"] == "wolf":
+            villagers = [index for index in targets if room["players"][index]["role"] != "wolf"]
+            if villagers:
+                targets = villagers
+        if targets:
+            room["votes"][seat] = random.choice(targets)
+
+
+@app.websocket("/ws/werewolf/{room_code}")
+async def werewolf_socket(websocket: WebSocket, room_code: str) -> None:
+    if not room_code.isalnum() or not 4 <= len(room_code) <= 8:
+        await websocket.close(code=1008)
+        return
+    await websocket.accept()
+    code = room_code.upper()
+    room = werewolf_rooms.setdefault(code, {
+        "code": code,
+        "players": [],
+        "host": 0,
+        "phase": "lobby",
+        "day": 1,
+        "actions": {},
+        "votes": {},
+        "message": "รอผู้เล่นเข้าห้อง (อย่างน้อย 5 คน)",
+        "winner": None,
+    })
+    seat = None
+    try:
+        hello = await websocket.receive_json()
+        token = hello.get("token")
+        name = hello.get("name")
+        if hello.get("type") != "join" or not isinstance(token, str) or not 8 <= len(token) <= 100:
+            await websocket.send_json({"type": "error", "message": "ข้อมูลเข้าห้องไม่ถูกต้อง"})
+            await websocket.close(code=1008)
+            return
+        seat = next((index for index, player in enumerate(room["players"]) if player["token"] == token), None)
+        if seat is None:
+            if room["phase"] != "lobby":
+                await websocket.send_json({"type": "error", "message": "เกมเริ่มแล้ว ไม่สามารถเข้าร่วมใหม่ได้"})
+                await websocket.close(code=1008)
+                return
+            if len(room["players"]) >= 12:
+                await websocket.send_json({"type": "error", "message": "ห้องเต็มแล้ว (สูงสุด 12 คน)"})
+                await websocket.close(code=1008)
+                return
+            seat = len(room["players"])
+            room["players"].append({
+                "token": token,
+                "name": name.strip()[:32] if isinstance(name, str) and name.strip() else f"ผู้เล่น {seat + 1}",
+                "socket": None,
+                "role": None,
+                "alive": True,
+                "private_note": "",
+            })
+        player = room["players"][seat]
+        old_socket = player["socket"]
+        if old_socket is not None and old_socket is not websocket:
+            await old_socket.close(code=1000)
+        player["socket"] = websocket
+        if isinstance(name, str) and name.strip():
+            player["name"] = name.strip()[:32]
+        await websocket.send_json(werewolf_snapshot(room, seat))
+        await send_werewolf_state(room)
+
+        while True:
+            message = await websocket.receive_json()
+            if not isinstance(message, dict):
+                continue
+            if message.get("type") in {"start", "start_ai"} and seat == room["host"] and room["phase"] == "lobby":
+                if message.get("type") == "start_ai":
+                    while len(room["players"]) < 5:
+                        bot_seat = len(room["players"])
+                        room["players"].append({
+                            "token": f"ai-{code}-{bot_seat}",
+                            "name": f"AI {bot_seat}",
+                            "socket": None,
+                            "role": None,
+                            "alive": True,
+                            "private_note": "",
+                            "is_ai": True,
+                        })
+                humans_connected = all(
+                    item.get("is_ai", False) or item["socket"] is not None
+                    for item in room["players"]
+                )
+                if len(room["players"]) < 5 or not humans_connected:
+                    await websocket.send_json({"type": "error", "message": "ต้องมีผู้เล่นออนไลน์อย่างน้อย 5 คนจึงเริ่มได้"})
+                    continue
+                roles = ["wolf"] * max(1, min(3, len(room["players"]) // 4)) + ["seer", "doctor"]
+                roles += ["villager"] * (len(room["players"]) - len(roles))
+                random.shuffle(roles)
+                for item, role in zip(room["players"], roles):
+                    item["role"] = role
+                    item["alive"] = True
+                    item["private_note"] = ""
+                room["phase"] = "night"
+                room["day"] = 1
+                room["actions"] = {}
+                room["votes"] = {}
+                room["winner"] = None
+                room["message"] = "คืนที่ 1: บทบาทพิเศษเลือกเป้าหมาย"
+                if message.get("type") == "start_ai":
+                    fill_werewolf_ai_actions(room)
+                await send_werewolf_state(room)
+                if message.get("type") == "start_ai":
+                    await resolve_werewolf_night(room)
+            elif message.get("type") == "action" and room["phase"] == "night":
+                target = message.get("target")
+                if (
+                    not room["players"][seat]["alive"]
+                    or room["players"][seat]["role"] not in {"wolf", "seer", "doctor"}
+                    or seat in room["actions"]
+                    or not isinstance(target, int)
+                    or not 0 <= target < len(room["players"])
+                    or not room["players"][target]["alive"]
+                    or target == seat
+                    or (room["players"][seat]["role"] == "wolf" and room["players"][target]["role"] == "wolf")
+                ):
+                    await websocket.send_json({"type": "error", "message": "เลือกเป้าหมายนี้ไม่ได้"})
+                    continue
+                room["actions"][seat] = target
+                await websocket.send_json({"type": "notice", "message": "บันทึกการเลือกแล้ว"})
+                await resolve_werewolf_night(room)
+            elif message.get("type") == "vote" and room["phase"] == "day":
+                target = message.get("target")
+                if (
+                    not room["players"][seat]["alive"]
+                    or seat in room["votes"]
+                    or not isinstance(target, int)
+                    or not 0 <= target < len(room["players"])
+                    or not room["players"][target]["alive"]
+                    or target == seat
+                ):
+                    await websocket.send_json({"type": "error", "message": "โหวตเป้าหมายนี้ไม่ได้"})
+                    continue
+                room["votes"][seat] = target
+                await websocket.send_json({"type": "notice", "message": "บันทึกคะแนนโหวตแล้ว"})
+                await resolve_werewolf_vote(room)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        if seat is not None and seat < len(room["players"]) and room["players"][seat]["socket"] is websocket:
+            room["players"][seat]["socket"] = None
+            if room["phase"] == "night":
+                await resolve_werewolf_night(room)
+            elif room["phase"] == "day":
+                await resolve_werewolf_vote(room)
+            else:
+                await send_werewolf_state(room)
 SCORE_DB = Path(os.environ.get("SCORE_DB", Path(__file__).with_name("game_scores.db")))
 SCORE_DB.parent.mkdir(parents=True, exist_ok=True)
 
@@ -558,6 +884,7 @@ async def home() -> str:
             </div>
             <a class="game-link" href="/makhos">เล่นหมากฮอสไทย →</a>
             <a class="game-link" href="/uno">เล่น UNO →</a>
+            <a class="game-link" href="/werewolf">เล่น Werewolf →</a>
           </header>
 
           <div class="layout">
@@ -1143,6 +1470,248 @@ async def home() -> str:
     """
 
 
+@app.get("/werewolf", response_class=HTMLResponse)
+async def werewolf() -> str:
+    return """
+    <!DOCTYPE html>
+    <html lang="th">
+      <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#252c29">
+        <title>Werewolf — เกมหมาป่าในหมู่เรา</title>
+        <link rel="preconnect" href="https://fonts.googleapis.com">
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link href="https://fonts.googleapis.com/css2?family=Kanit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+        <style>
+          :root { font-family: "Kanit", sans-serif; color: #252b27; background: #f3f2ed; }
+          * { box-sizing: border-box; }
+          body { min-width: 320px; min-height: 100vh; margin: 0; padding: 28px 16px 42px; background: radial-gradient(ellipse at 10% 5%,#dfe5da,transparent 35%),#f3f2ed; }
+          .app { width: min(100%,760px); margin: 0 auto; }
+          header { display:flex; align-items:center; justify-content:space-between; gap:14px; margin-bottom:20px; }
+          .brand { display:flex; align-items:center; gap:12px; }
+          .mark { display:grid; width:46px; height:46px; place-items:center; border-radius:15px; color:#fff; background:#344a3c; font-size:24px; }
+          h1 { margin:0; font-size:22px; font-weight:600; }
+          .tagline { margin:1px 0 0; color:#81867d; font-size:13px; }
+          nav { display:flex; gap:12px; }
+          nav a { color:#53634f; font-size:13px; text-decoration:none; }
+          .card { padding:clamp(16px,4vw,28px); border:1px solid #e8e6de; border-radius:21px; background:rgba(255,255,255,.92); box-shadow:0 14px 40px #2c31270d; }
+          .room-tools { display:grid; grid-template-columns:1fr auto auto auto; gap:8px; padding:12px; border:1px solid #e8e6de; border-radius:13px; background:#fafaf7; }
+          input { min-width:0; min-height:40px; padding:0 11px; border:1px solid #e3e3da; border-radius:10px; font:400 13px "Kanit",sans-serif; }
+          #player-name { grid-column:1/-1; }
+          #room-code { text-transform:uppercase; }
+          button { min-height:40px; padding:0 13px; border:1px solid #e2e4dc; border-radius:10px; color:#4c5c4d; background:#fff; font:400 13px "Kanit",sans-serif; cursor:pointer; }
+          button:hover:not(:disabled) { background:#eff2eb; }
+          button.primary { border-color:#344a3c; color:#fff; background:#344a3c; }
+          button.primary:hover:not(:disabled) { background:#435c48; }
+          button:disabled { color:#a4a79f; cursor:not-allowed; }
+          .room-status { grid-column:1/-1; min-height:18px; color:#858b7f; font-size:12px; }
+          .round-status { margin:20px 0 14px; padding:17px; border-radius:15px; color:#fff; background:linear-gradient(120deg,#344a3c,#536b58); text-align:center; }
+          .round-status strong { display:block; font-size:20px; font-weight:500; }
+          .round-status span { display:block; margin-top:3px; color:#e1e9df; font-size:13px; }
+          .role { margin:14px 0; padding:16px; border:1px dashed #dedfd6; border-radius:14px; background:#fafaf7; text-align:center; }
+          .role strong { display:block; color:#344a3c; font-size:19px; font-weight:500; }
+          .role span { color:#777f74; font-size:12px; }
+          .section-title { margin:18px 0 9px; color:#343c34; font-size:15px; font-weight:500; }
+          .players { display:grid; grid-template-columns:repeat(auto-fit,minmax(145px,1fr)); gap:8px; }
+          .player { display:flex; align-items:center; gap:8px; min-height:43px; padding:8px 10px; border:1px solid #e9e9e2; border-radius:11px; color:#475046; background:#fff; font-size:13px; }
+          .player.me { border-color:#9eaf99; background:#f0f4ee; }
+          .player.dead { color:#a0a39d; background:#f2f1ed; text-decoration:line-through; }
+          .player .dot { width:8px; height:8px; flex:none; border-radius:50%; background:#79a374; }
+          .player .dot.offline { background:#c7c9c1; }
+          .player .seat { margin-left:auto; color:#8d9289; font-size:11px; }
+          .action-panel { margin-top:18px; padding:15px; border-radius:14px; background:#f5f6f1; }
+          .targets { display:flex; flex-wrap:wrap; gap:8px; }
+          .target-button { min-width:100px; }
+          .help { margin:14px 0 0; color:#92978d; font-size:12px; line-height:1.7; }
+          .hidden { display:none !important; }
+          @media(max-width:520px) { body{padding:18px 10px 30px} header{align-items:flex-start} nav{flex-direction:column;gap:4px;text-align:right} .room-tools{grid-template-columns:1fr 1fr} #room-code{grid-column:1/-1} .players{grid-template-columns:repeat(2,minmax(0,1fr))} }
+        </style>
+      </head>
+      <body>
+        <main class="app">
+          <header>
+            <div class="brand"><div class="mark" aria-hidden="true">🐺</div><div><h1>Werewolf</h1><p class="tagline">ใครคือหมาป่าที่ซ่อนอยู่ในหมู่เรา?</p></div></div>
+            <nav aria-label="เกมอื่น"><a href="/">← หมากรุก</a><a href="/makhos">หมากฮอส</a><a href="/uno">UNO</a></nav>
+          </header>
+          <section class="card">
+            <div class="room-tools">
+              <input id="player-name" maxlength="32" placeholder="ชื่อของคุณ" aria-label="ชื่อของคุณ">
+              <input id="room-code" maxlength="6" placeholder="รหัสห้อง" aria-label="รหัสห้อง">
+              <button id="join-room" type="button">เข้าห้อง</button>
+              <button id="create-room" class="primary" type="button">สร้างห้อง</button>
+              <button id="copy-room" type="button" disabled>คัดลอกรหัส</button>
+              <div id="room-status" class="room-status" role="status" aria-live="polite">สร้างห้องแล้วชวนเพื่อนอย่างน้อย 4 คน</div>
+            </div>
+            <div class="round-status" aria-live="polite"><strong id="phase-title">ยังไม่ได้เข้าห้อง</strong><span id="phase-message">เกมนี้เล่นได้ 5–12 คน บทบาทของคุณจะแสดงให้เห็นคนเดียว</span></div>
+            <div id="role-card" class="role hidden"><strong id="role-title"></strong><span id="role-description"></span></div>
+            <h2 class="section-title">ผู้เล่นในห้อง</h2>
+            <div id="players" class="players"></div>
+            <div id="lobby-panel" class="action-panel">
+              <p class="help">เลือกเล่นกับเพื่อนเมื่อมีผู้เล่นออนไลน์อย่างน้อย 5 คน หรือเล่นกับ AI ได้ทันที ระบบจะเติม AI ให้ครบ 5 คน</p>
+              <button id="start-game" class="primary" type="button" disabled>เริ่มเกม (เจ้าของห้อง)</button>
+              <button id="start-ai" type="button" disabled>เล่นกับ AI</button>
+            </div>
+            <div id="action-panel" class="action-panel hidden">
+              <h2 id="action-title" class="section-title"></h2>
+              <div id="targets" class="targets"></div>
+              <p id="action-help" class="help"></p>
+            </div>
+            <p class="help">กลางคืน: หมาป่าเลือกเหยื่อ, หมอเลือกช่วยชีวิต, ผู้หยั่งรู้ตรวจสอบบทบาท · กลางวัน: ผู้เล่นที่ยังอยู่โหวตขับไล่ผู้ต้องสงสัย · ชาวบ้านชนะเมื่อกำจัดหมาป่าหมด ส่วนหมาป่าชนะเมื่อมีจำนวนเท่าหรือมากกว่าฝ่ายชาวบ้าน</p>
+          </section>
+        </main>
+        <script>
+          const roleLabels = { wolf:"หมาป่า", seer:"ผู้หยั่งรู้", doctor:"หมอ", villager:"ชาวบ้าน" };
+          const roleDescriptions = {
+            wolf:"เลือกผู้เล่นที่ยังมีชีวิตหนึ่งคนเป็นเหยื่อ (หมาป่าเลือกกันเองไม่ได้)",
+            seer:"เลือกผู้เล่นหนึ่งคนเพื่อตรวจสอบว่าเป็นหมาป่าหรือไม่",
+            doctor:"เลือกผู้เล่นหนึ่งคนเพื่อช่วยให้รอดจากการถูกล่า",
+            villager:"ไม่มีบทบาทพิเศษ ใช้เบาะแสและการพูดคุยเพื่อหาหมาป่า",
+          };
+          let socket = null;
+          let state = null;
+          let seat = null;
+          let token = localStorage.getItem("playerToken");
+          if (!token) { token = crypto.randomUUID(); localStorage.setItem("playerToken", token); }
+          const nameInput = document.getElementById("player-name");
+          const codeInput = document.getElementById("room-code");
+          const roomStatus = document.getElementById("room-status");
+          nameInput.value = localStorage.getItem("gamePlayerName") || "";
+
+          function send(payload) {
+            if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(payload));
+          }
+
+          function connect(code) {
+            if (socket) socket.close();
+            code = code.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
+            if (code.length < 4) { roomStatus.textContent = "กรอกรหัสห้องอย่างน้อย 4 ตัว"; return; }
+            const name = nameInput.value.trim().slice(0, 32) || "ผู้เล่น";
+            localStorage.setItem("gamePlayerName", name);
+            codeInput.value = code;
+            roomStatus.textContent = "กำลังเชื่อมต่อห้อง " + code + "…";
+            const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+            socket = new WebSocket(protocol + "//" + location.host + "/ws/werewolf/" + code);
+            socket.addEventListener("open", () => send({ type:"join", token, name }));
+            socket.addEventListener("message", (event) => {
+              const message = JSON.parse(event.data);
+              if (message.type === "error" || message.type === "notice") {
+                roomStatus.textContent = message.message;
+                return;
+              }
+              if (message.type === "state") {
+                state = message;
+                seat = message.seat;
+                roomStatus.textContent = "ห้อง " + message.room + " · ผู้เล่น " +
+                  message.players.filter((player) => player.connected).length + "/" + message.players.length + " คนออนไลน์";
+                document.getElementById("copy-room").disabled = false;
+                render();
+              }
+            });
+            socket.addEventListener("close", () => { roomStatus.textContent = "การเชื่อมต่อขาดหาย · ลองเข้าห้องอีกครั้ง"; });
+          }
+
+          function render() {
+            if (!state) return;
+            const phaseTitle = document.getElementById("phase-title");
+            const phaseMessage = document.getElementById("phase-message");
+            const roleCard = document.getElementById("role-card");
+            const playersElement = document.getElementById("players");
+            const lobby = document.getElementById("lobby-panel");
+            const actions = document.getElementById("action-panel");
+            phaseTitle.textContent = state.phase === "lobby" ? "รอผู้เล่น · ห้อง " + state.room
+              : state.phase === "night" ? "🌙 กลางคืน · คืนที่ " + state.day
+              : state.phase === "day" ? "☀️ กลางวัน · วันที่ " + state.day
+              : state.winner === "villagers" ? "ชาวบ้านชนะ! 🎉" : "หมาป่าชนะ! 🐺";
+            phaseMessage.textContent = state.message || "";
+            roleCard.classList.toggle("hidden", !state.role || state.phase === "lobby");
+            if (state.role) {
+              document.getElementById("role-title").textContent = "บทบาทของคุณ: " + roleLabels[state.role];
+              document.getElementById("role-description").textContent = state.private_note || roleDescriptions[state.role];
+            }
+            playersElement.replaceChildren();
+            state.players.forEach((player, index) => {
+              const item = document.createElement("div");
+              item.className = "player" + (player.alive ? "" : " dead") + (index === seat ? " me" : "");
+              const dot = document.createElement("span");
+              dot.className = "dot" + (player.connected ? "" : " offline");
+              const name = document.createElement("span");
+              name.textContent = player.name + (player.is_ai ? " 🤖" : "") + (index === seat ? " (คุณ)" : "");
+              const label = document.createElement("span");
+              label.className = "seat";
+              label.textContent = player.alive ? (player.connected ? "อยู่" : "หลุด") : "ออกแล้ว";
+              item.append(dot, name, label);
+              playersElement.append(item);
+            });
+
+            const isLobby = state.phase === "lobby";
+            lobby.classList.toggle("hidden", !isLobby);
+            document.getElementById("start-game").disabled = seat !== state.host ||
+              state.players.length < 5 || state.players.some((player) => !player.connected);
+            document.getElementById("start-ai").disabled = seat !== state.host || state.players.some((player) => !player.connected);
+            actions.classList.toggle("hidden", isLobby || state.phase === "ended");
+            if (isLobby || state.phase === "ended") return;
+            const title = document.getElementById("action-title");
+            const help = document.getElementById("action-help");
+            const targets = document.getElementById("targets");
+            targets.replaceChildren();
+            const me = state.players[seat];
+            if (!me || !me.alive) {
+              title.textContent = "คุณออกจากเกมแล้ว";
+              help.textContent = "รอดูผลเกมได้เลย";
+              return;
+            }
+            let candidates = [];
+            let actionType = "";
+            if (state.phase === "night" && ["wolf","seer","doctor"].includes(state.role)) {
+              actionType = "action";
+              candidates = state.players.map((player, index) => ({ player, index }))
+                .filter(({ player, index }) => player.alive && index !== seat &&
+                  !(state.role === "wolf" && state.wolf_teammates.includes(index)));
+              title.textContent = state.role === "wolf" ? "หมาป่า: เลือกเหยื่อ"
+                : state.role === "seer" ? "ผู้หยั่งรู้: เลือกตรวจสอบ" : "หมอ: เลือกช่วยชีวิต";
+              help.textContent = state.submitted ? "บันทึกการเลือกแล้ว รอผู้เล่นบทบาทพิเศษคนอื่น" : roleDescriptions[state.role];
+            } else if (state.phase === "day") {
+              actionType = "vote";
+              candidates = state.players.map((player, index) => ({ player, index }))
+                .filter(({ player, index }) => player.alive && index !== seat);
+              title.textContent = "โหวตผู้ต้องสงสัย";
+              help.textContent = state.submitted ? "รับคะแนนโหวตแล้ว รอผู้เล่นคนอื่น" : "เลือกผู้เล่นหนึ่งคนที่ต้องการโหวตให้ออกจากหมู่บ้าน";
+            } else {
+              title.textContent = state.phase === "night" ? "คุณรอให้บทบาทพิเศษลงมือ" : "รอผลโหวต";
+              help.textContent = "เมื่อผู้เล่นที่ยังอยู่ดำเนินการครบ ระบบจะเปลี่ยนช่วงให้อัตโนมัติ";
+            }
+            candidates.forEach(({ player, index }) => {
+              const button = document.createElement("button");
+              button.type = "button";
+              button.className = "target-button";
+              button.textContent = player.name;
+              button.disabled = state.submitted;
+              button.addEventListener("click", () => send({ type: actionType, target: index }));
+              targets.append(button);
+            });
+          }
+
+          document.getElementById("create-room").addEventListener("click", () => {
+            const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+            let code = "";
+            for (let i = 0; i < 6; i++) code += alphabet[Math.floor(Math.random() * alphabet.length)];
+            connect(code);
+          });
+          document.getElementById("join-room").addEventListener("click", () => connect(codeInput.value));
+          codeInput.addEventListener("keydown", (event) => { if (event.key === "Enter") connect(codeInput.value); });
+          document.getElementById("copy-room").addEventListener("click", async () => {
+            await navigator.clipboard.writeText(codeInput.value);
+            roomStatus.textContent = "คัดลอกรหัสแล้ว ส่งให้เพื่อนได้เลย";
+          });
+          document.getElementById("start-game").addEventListener("click", () => send({ type:"start" }));
+          document.getElementById("start-ai").addEventListener("click", () => send({ type:"start_ai" }));
+        </script>
+      </body>
+    </html>
+    """
+
+
 @app.get("/uno", response_class=HTMLResponse)
 async def uno() -> str:
     return """
@@ -1259,6 +1828,7 @@ async def uno() -> str:
             <nav class="nav-links" aria-label="เกมอื่น">
               <a href="/">← หมากรุก</a>
               <a href="/makhos">หมากฮอสไทย →</a>
+              <a href="/werewolf">Werewolf →</a>
             </nav>
           </header>
           <section class="table" aria-label="โต๊ะเกม UNO">
@@ -1904,6 +2474,7 @@ async def makhos() -> str:
             </div>
             <a class="back-link" href="/">← หมากรุก</a>
             <a class="back-link" href="/uno">เล่น UNO →</a>
+            <a class="back-link" href="/werewolf">Werewolf →</a>
           </header>
           <div class="layout">
             <section class="board-card" aria-label="กระดานหมากฮอสไทย">
