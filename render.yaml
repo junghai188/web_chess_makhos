@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: thai-board-games
+    runtime: docker
+    plan: starter
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /
+    envVars:
+      - key: SCORE_DB
+        value: /var/data/game_scores.db
+    disk:
+      name: game-scores
+      mountPath: /var/data
+      sizeGB: 1
