@@ -2143,7 +2143,10 @@ async def makhos() -> str:
 
           function captureOptions(position, row, col, piece) {
             const options = [];
-            for (const [dr, dc] of directions) {
+            const captureDirections = piece.king
+              ? directions
+              : directions.filter(([dr]) => dr === (piece.color === "w" ? -1 : 1));
+            for (const [dr, dc] of captureDirections) {
               let r = row + dr;
               let c = col + dc;
               if (!piece.king) {
@@ -2166,10 +2169,8 @@ async def makhos() -> str:
               const captured = { row: r, col: c };
               r += dr;
               c += dc;
-              while (inside(r, c) && !position[r][c]) {
+              if (inside(r, c) && !position[r][c]) {
                 options.push({ to: { row: r, col: c }, capture: captured });
-                r += dr;
-                c += dc;
               }
             }
             return options;
