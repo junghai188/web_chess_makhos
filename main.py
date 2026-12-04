@@ -254,11 +254,15 @@ async def werewolf_socket(websocket: WebSocket, room_code: str) -> None:
                 continue
             if message.get("type") in {"start", "start_ai"} and seat == room["host"] and room["phase"] == "lobby":
                 if message.get("type") == "start_ai":
-                    while len(room["players"]) < 5:
+                    human_players = [item for item in room["players"] if not item.get("is_ai", False)]
+                    if len(human_players) != 1:
+                        await websocket.send_json({"type": "error", "message": "โหมดเล่นกับ AI ต้องมีผู้เล่นจริงเพียง 1 คน"})
+                        continue
+                    while sum(item.get("is_ai", False) for item in room["players"]) < 10:
                         bot_seat = len(room["players"])
                         room["players"].append({
                             "token": f"ai-{code}-{bot_seat}",
-                            "name": f"AI {bot_seat}",
+                            "name": f"AI {sum(item.get('is_ai', False) for item in room['players']) + 1}",
                             "socket": None,
                             "role": None,
                             "alive": True,
@@ -1548,7 +1552,7 @@ async def werewolf() -> str:
             <h2 class="section-title">ผู้เล่นในห้อง</h2>
             <div id="players" class="players"></div>
             <div id="lobby-panel" class="action-panel">
-              <p class="help">เลือกเล่นกับเพื่อนเมื่อมีผู้เล่นออนไลน์อย่างน้อย 5 คน หรือเล่นกับ AI ได้ทันที ระบบจะเติม AI ให้ครบ 5 คน</p>
+              <p class="help">เลือกเล่นกับเพื่อนเมื่อมีผู้เล่นออนไลน์อย่างน้อย 5 คน หรือเล่นคนเดียวกับ AI 10 คน รวม 11 ผู้เล่น</p>
               <button id="start-game" class="primary" type="button" disabled>เริ่มเกม (เจ้าของห้อง)</button>
               <button id="start-ai" type="button" disabled>เล่นกับ AI</button>
             </div>
